@@ -1,0 +1,493 @@
+---
+title: "Reproducible analysis: diagnostic labels, scanner/software effects and cohort effects in ADNI"
+format:
+  html:
+    toc: true
+    code-fold: show
+    embed-resources: true
+execute:
+  warning: false
+  message: true
+---
+
+## About this document
+
+**Required files** (set `data_dir` below): `adnimerge.csv`, `UCSFFSX7.csv` (UCSF FreeSurfer 7.2.0), `DXSUM.csv`, and `All_Subjects_CDR_13Nov2026.csv` (global CDR and memory box). If the CDR file is missing the CDR criterion is skipped and this is stated in the output.
+
+**Where the volumes come from.** All hippocampal volumes in Tables 2 to 4 are the `Hippocampus` column of ADNIMERGE, which covers all four phases (UCSF FreeSurfer 4.3 for ADNI1, 5.1 for ADNIGO and ADNI2, 6.0 for ADNI3). `UCSFFSX7.csv` is a separate UCSF reprocessing of the same images with FreeSurfer 7.2.0, used only in Section 7b to separate field strength from software version. `Hipp_LG_VL.csv` (ASHS hippocampal subfield volumes, a different segmentation method on a different scale) is not used in any analysis here.
+
+
+## 0. Setup
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(lme4)
+  library(lmerTest)     # p-values for lmer (masks lme4::lmer)
+  library(broom.mixed)  # tidy() for lmer
+  library(ggeffects)
+  library(plotly)
+  library(knitr)
+  library(emmeans)
+})
+
+data_dir <- "Data"                                   # folder with the ADNI csv files
+cdr_file <- file.path(data_dir, "All_Subjects_CDR_13Nov2026.csv")   # global CDR and memory box
+phases    <- c("ADNI1", "ADNIGO", "ADNI2", "ADNI3")
+dx_levels <- c("CN", "SMC", "EMCI", "MCI", "LMCI", "AD")
+ctrl <- lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+
+# compares a result with the reference value from the Python check script
+check <- function(label, got, expected, tol = 0.05) {
+  ok <- abs(got - expected) <= tol * abs(expected)
+  cat(sprintf("%-55s got %10.2f | reference %10.2f | %s\n", label, got, expected, if (ok) "OK" else "CHECK"))
+}
+tidy_fixed <- function(m) broom.mixed::tidy(m, effects = "fixed", conf.int = TRUE)
+```
+
+## 1. Load and standardise (one place, one time)
+
+```{r load}
+adnimerge <- read_csv(file.path(data_dir, "adnimerge.csv"), show_col_types = FALSE, guess_max = 1e6)
+
+# ADNIMERGE gives the visit diagnosis as CN / MCI / Dementia. MCI is split into EMCI / LMCI using DX_bl
+# (in ADNI1 both are simply "MCI"); SMC is kept when DX_bl is SMC.
+dx_label <- function(DX, DX_bl, PHASE) {
+  out <- case_when(
+    DX == "Dementia"                           ~ "AD",
+    DX == "MCI" & DX_bl %in% c("EMCI", "LMCI") ~ DX_bl,
+    DX == "MCI"                                ~ "LMCI",
+    DX == "CN" & DX_bl == "SMC"                ~ "SMC",
+    DX == "CN"                                 ~ "CN",
+    TRUE                                       ~ NA_character_
+  )
+  if_else(PHASE == "ADNI1" & out %in% c("EMCI", "LMCI"), "MCI", out)
+}
+
+visits <- adnimerge |>
+  mutate(
+    RID      = as.character(RID),
+    EXAMDATE = as.Date(EXAMDATE),
+    PHASE    = factor(COLPROT,  levels = phases),     # protocol of THIS visit
+    ORIG     = factor(ORIGPROT, levels = phases),     # protocol of first enrollment
+    Hippocampus = as.numeric(Hippocampus),
+    # field strength: ADNIMERGE leaves it missing for ADNI3, which was acquired entirely at 3T
+    field = case_when(str_detect(FLDSTRENG, "^1\\.5") ~ "1.5T",
+                      str_detect(FLDSTRENG, "^3")     ~ "3T",
+                      PHASE == "ADNI3"                ~ "3T"),
+    FS = case_when(str_detect(FSVERSION, "4\\.3")      ~ "FS 4.3",
+                   str_detect(FSVERSION, "\\(5\\.1\\)") ~ "FS 5.x",
+                   str_detect(FSVERSION, "\\(6\\.0\\)") ~ "FS 6/7"),
+    # at baseline a missing visit diagnosis is filled from DX_bl; at later visits it stays missing
+    DX2 = coalesce(DX, if_else(VISCODE == "bl",
+                               case_when(DX_bl %in% c("CN", "SMC")    ~ "CN",
+                                         DX_bl %in% c("EMCI", "LMCI") ~ "MCI",
+                                         DX_bl == "AD"                ~ "Dementia"),
+                               NA_character_)),
+    Dx = dx_label(DX2, DX_bl, PHASE)
+  ) |>
+  arrange(RID, EXAMDATE) |>
+  group_by(RID) |>
+  mutate(is_roll = n_distinct(PHASE, na.rm = TRUE) > 1,       # ever appears in a later phase
+         yrs     = as.numeric(EXAMDATE - min(EXAMDATE, na.rm = TRUE)) / 365.25) |>
+  ungroup() |>
+  mutate(status = factor(if_else(is_roll, "Rollover", "New enrollee"), levels = c("New enrollee", "Rollover")),
+         CDGLOBAL = NA_real_)
+
+# Global CDR and memory box. -1 is a missing-value code. Eligibility is judged at SCREENING, and new enrollees have no CDR
+# at the baseline visit code, so their screening CDR is kept separately (CDGLOBAL_sc / CDMEMORY_sc).
+cdr_file <- read_csv("Data/cdr_file.csv")
+
+if (file.exists(cdr_file)) {
+  cdr <- read_csv(cdr_file, show_col_types = FALSE) |>
+    filter(PHASE %in% phases) |>
+    transmute(RID = as.character(RID), PHASE = factor(PHASE, levels = phases), VISCODE2,
+              CDGLOBAL = na_if(CDGLOBAL, -1), CDMEMORY = na_if(CDMEMORY, -1)) |>
+    distinct(RID, PHASE, VISCODE2, .keep_all = TRUE)
+  cdr_visit <- cdr |> select(RID, PHASE, VISCODE = VISCODE2, CDGLOBAL, CDMEMORY)
+  cdr_sc <- cdr |> filter(VISCODE2 == "sc") |>
+    select(RID, PHASE, CDGLOBAL_sc = CDGLOBAL, CDMEMORY_sc = CDMEMORY) |> distinct(RID, PHASE, .keep_all = TRUE)
+} else {
+  message("No CDR file found at ", cdr_file, ": the CDR criterion is NOT applied (MMSE and Logical Memory only).")
+  cdr_visit <- tibble(RID = character(), PHASE = factor(levels = phases), VISCODE = character(), CDGLOBAL = numeric(), CDMEMORY = numeric())
+  cdr_sc    <- tibble(RID = character(), PHASE = factor(levels = phases), CDGLOBAL_sc = numeric(), CDMEMORY_sc = numeric())
+}
+visits <- visits |>
+  select(-CDGLOBAL) |>
+  left_join(cdr_visit, by = c("RID", "PHASE", "VISCODE")) |>
+  left_join(cdr_sc,    by = c("RID", "PHASE"))
+
+# CHECK: every FreeSurfer string and field strength was parsed
+count(visits |> filter(!is.na(Hippocampus)), FSVERSION, FS, field) |> print()
+```
+
+## 2. Entry criteria (this is also the eligibility table for the paper)
+
+Criteria are those supplied by the authors from the ADNI protocols. "LOWLM" is the ADNI1 MCI / ADNI2 LMCI logical-memory ceiling. ADNI3 has a single MCI group and an AD group that also has a logical-memory ceiling. The ADNI3 protocol also allows exceptions for participants with fewer than 8 years of education (Project Director discretion): CN may fall below MMSE 24 (no limit is stated) and AD may reach MMSE 25. These are applied in a second column (`oob_any_exc`); the main column is strict. In ADNI3 the CDR criterion adds the memory box (CN = 0; MCI at least 0.5).
+
+```{r criteria}
+criteria <- tribble(
+  ~set,    ~description,                          ~mmse_min, ~mmse_max, ~lm_lo16, ~lm_hi16, ~lm_lo815, ~lm_hi815, ~lm_lo07, ~lm_hi07, ~cdr_min, ~cdr_max,
+  "CN",    "CN / SMC (all phases)",               24, 30,    9,    Inf,  5,    Inf,  3,    Inf,  0,   0,
+  "LOWLM", "ADNI1 MCI, ADNI2 LMCI",               24, 30,    -Inf, 8,    -Inf, 4,    -Inf, 2,    0.5, 0.5,
+  "EMCI",  "ADNIGO / ADNI2 EMCI",                 24, 30,    9,    11,   5,    9,    3,    6,    0.5, 0.5,
+  "AD12",  "ADNI1/GO/2 AD (no LM criterion)",     20, 26,    -Inf, Inf,  -Inf, Inf,  -Inf, Inf,  0.5, 1,
+  "MCI3",  "ADNI3 MCI (EMCI and LMCI combined)",  24, 30,    -Inf, 10,   -Inf, 9,    -Inf, 6,    0.5, 0.5,
+  "AD3",   "ADNI3 AD",                            20, 24,    -Inf, 8,    -Inf, 4,    -Inf, 2,    0.5, 1
+)
+kable(criteria, caption = "Entry criteria used for the out-of-range classification (LM = Logical Memory II, by years of education)")
+
+crit_set <- function(phase, dx) {
+  case_when(
+    dx %in% c("CN", "SMC")                                    ~ "CN",
+    phase == "ADNI3" & dx %in% c("EMCI", "LMCI", "MCI")       ~ "MCI3",
+    phase == "ADNI3" & dx == "AD"                             ~ "AD3",
+    dx == "AD"                                                ~ "AD12",
+    dx == "EMCI" & phase %in% c("ADNIGO", "ADNI2")            ~ "EMCI",
+    dx %in% c("MCI", "LMCI")                                  ~ "LOWLM"
+  )
+}
+
+add_oob <- function(df) {
+  df |>
+    mutate(set = crit_set(as.character(PHASE), Dx)) |>
+    left_join(select(criteria, -description), by = "set") |>
+    mutate(
+      lm_lo = case_when(PTEDUCAT >= 16 ~ lm_lo16, PTEDUCAT >= 8 ~ lm_lo815, PTEDUCAT >= 0 ~ lm_lo07),
+      lm_hi = case_when(PTEDUCAT >= 16 ~ lm_hi16, PTEDUCAT >= 8 ~ lm_hi815, PTEDUCAT >= 0 ~ lm_hi07),
+      short_edu = coalesce(PTEDUCAT < 8, FALSE),
+      mmse_lo_exc = if_else(PHASE == "ADNI3" & short_edu & set == "CN", -Inf, mmse_min),
+      mmse_hi_exc = if_else(PHASE == "ADNI3" & short_edu & set == "AD3", 25, mmse_max),
+      oob_lm   = if_else(is.na(LDELTOTAL) | is.na(lm_lo), NA, LDELTOTAL < lm_lo | LDELTOTAL > lm_hi),
+      oob_mmse = if_else(is.na(MMSE), NA, MMSE < mmse_min | MMSE > mmse_max),
+      oob_mmse_exc = if_else(is.na(MMSE), NA, MMSE < mmse_lo_exc | MMSE > mmse_hi_exc),
+      oob_cdr_global = if_else(is.na(CDGLOBAL), NA, CDGLOBAL < cdr_min | CDGLOBAL > cdr_max),
+      oob_cdr = case_when(
+        is.na(oob_cdr_global) ~ NA,
+        oob_cdr_global ~ TRUE,
+        PHASE == "ADNI3" & Dx %in% c("CN", "SMC") & !is.na(CDMEMORY) ~ CDMEMORY != 0,
+        PHASE == "ADNI3" & Dx %in% c("EMCI", "LMCI", "MCI") & !is.na(CDMEMORY) ~ CDMEMORY < 0.5,
+        TRUE ~ FALSE
+      ),
+      n_assessed = (!is.na(oob_lm)) + (!is.na(oob_mmse)) + (!is.na(oob_cdr)),
+      oob_any     = if_else(n_assessed == 0, NA, rowSums(cbind(oob_lm, oob_mmse,     oob_cdr), na.rm = TRUE) > 0),
+      oob_any_exc = if_else(n_assessed == 0, NA, rowSums(cbind(oob_lm, oob_mmse_exc, oob_cdr), na.rm = TRUE) > 0)
+    )
+}
+```
+
+## 3. Phase-entry dataset (feeds Table 1, Figure 1 and the gap analysis)
+
+```{r entry}
+phase_entry <- visits |>
+  filter(!is.na(PHASE)) |>
+  group_by(RID, PHASE) |>
+  slice(1) |>                                  # first visit in each phase (visits are sorted by date)
+  ungroup() |>
+  filter(!is.na(Dx)) |>
+  mutate(
+    # rollovers are not re-screened against entry criteria
+    entry_type = if_else(ORIG == PHASE, "New enrollee", "Rollover"),
+    # new enrollees: judge CDR at screening (the visit ADNI eligibility uses); rollovers: CDR at the phase-entry visit
+    CDGLOBAL = if_else(entry_type == "New enrollee" & !is.na(CDGLOBAL_sc), CDGLOBAL_sc, CDGLOBAL),
+    CDMEMORY = if_else(entry_type == "New enrollee" & !is.na(CDMEMORY_sc), CDMEMORY_sc, CDMEMORY)
+  ) |>
+  add_oob() |>
+  mutate(Dx = factor(Dx, levels = dx_levels))
+message("phase-entry rows: ", nrow(phase_entry))
+```
+
+## 4. Table 1: out-of-range rates, new enrollees and rollovers separately
+
+```{r table1}
+table1 <- phase_entry |>
+  group_by(PHASE, entry_type, Dx) |>
+  summarise(
+    N = n(),
+    across(c(oob_lm, oob_mmse, oob_cdr, oob_any, oob_any_exc),
+           ~ round(100 * mean(.x, na.rm = TRUE), 1), .names = "pct_{.col}"),
+    .groups = "drop"
+  ) |>
+  arrange(PHASE, entry_type, Dx)
+kable(table1, caption = "Out-of-range rates (%) at phase entry")
+
+overall <- phase_entry |>
+  group_by(entry_type) |>
+  summarise(pct_oob_any = round(100 * mean(oob_any, na.rm = TRUE), 1), N = n())
+kable(overall, caption = "Overall out-of-range rate by entry type")
+# Reference (MMSE + LM + CDR): new enrollees 4.6 %, rollovers 41.7 %. ADNI1, ADNIGO and ADNI2 new enrollees are all at or below 3.3 %.
+```
+
+```{r emci-diagnostic}
+# Why the previous Figure 1 showed ~92% of ADNI2 EMCI as out of range: EMCI was held to the LMCI logical-memory ceiling.
+a2 <- phase_entry |> filter(PHASE == "ADNI2", Dx == "EMCI")
+lm_as_lmci <- with(a2, LDELTOTAL > case_when(PTEDUCAT >= 16 ~ 8, PTEDUCAT >= 8 ~ 4, TRUE ~ 2))
+cat(sprintf("ADNI2 EMCI (n = %d): LM out of range with EMCI bounds %.1f%% vs %.1f%% if held to the LMCI ceiling\n",
+            nrow(a2), 100 * mean(a2$oob_lm, na.rm = TRUE), 100 * mean(lm_as_lmci, na.rm = TRUE)))
+# Reference: 26.9% vs 90.3%
+```
+
+```{r adni3-labels}
+# In ADNI3 there is a single MCI enrollment group. ADNIMERGE's EMCI / LMCI split is derived from the Logical Memory score:
+# every "LMCI" is at or below the LMCI ceiling and every "EMCI" is above it.
+n3 <- phase_entry |>
+  filter(PHASE == "ADNI3", entry_type == "New enrollee", Dx %in% c("EMCI", "LMCI")) |>
+  mutate(at_or_below_lmci_ceiling = LDELTOTAL <= case_when(PTEDUCAT >= 16 ~ 8, PTEDUCAT >= 8 ~ 4, TRUE ~ 2))
+table(n3$Dx, n3$at_or_below_lmci_ceiling)
+# Reference: EMCI 111 above / 0 below; LMCI 0 above / 124 below
+```
+
+## 5. Figure 1 (built from the same `phase_entry` object)
+
+```{r figure1}
+#Plotly Sankey with fixed positions: one column per phase (ADNI1 ... ADNI3) plus an Attrition column, groups stacked from the
+# earliest stage (CN, top) to the latest (AD, bottom), and a legend for the ribbon colours (plotly has no native legend for
+# Sankey links, so it is drawn as annotations). Everything comes from `phase_entry`, the object behind Table 1.
+# Ribbons join a participant's record in one phase to their record in the next phase they appear in and are coloured by
+# the status of that NEXT record.
+link_cols <- c("Next record within entry-criteria range" = "rgba(0,114,178,0.55)",
+               "Next record out of range"                 = "rgba(230,159,0,0.60)",
+               "Next record not assessable"               = "rgba(100,100,100,0.55)",
+               "No record in a later phase (attrition)"   = "rgba(200,200,200,0.60)")
+y_anchor <- 0.5     # if the boxes overlap or sit too low, try 0 (y read as the top of a box) instead of 0.5 (its centre)
+node_gap <- 45      # vertical gap between boxes, in participants
+
+recs <- phase_entry |>
+  mutate(phase_i = as.integer(PHASE), Dx = as.character(Dx)) |>
+  arrange(RID, phase_i) |>
+  group_by(RID) |>
+  mutate(next_phase = lead(as.character(PHASE)), next_dx = lead(Dx), next_oob = lead(oob_any)) |>
+  ungroup()
+
+flows <- recs |>
+  mutate(
+    type = case_when(
+      is.na(next_phase) & PHASE != "ADNI3" ~ "No record in a later phase (attrition)",
+      is.na(next_phase)                    ~ NA_character_,       # ADNI3 is the last phase: no flow
+      is.na(next_oob)                      ~ "Next record not assessable",
+      next_oob                             ~ "Next record out of range",
+      TRUE                                 ~ "Next record within entry-criteria range"),
+    src = paste(PHASE, Dx),
+    tgt = if_else(is.na(next_phase), "Attrition", paste(next_phase, next_dx))
+  ) |>
+  filter(!is.na(type)) |>
+  count(src, tgt, type, name = "value")
+
+nodes <- phase_entry |>
+  mutate(Dx = as.character(Dx)) |>
+  count(PHASE, Dx, name = "n") |>
+  mutate(id = paste(PHASE, Dx), col = as.integer(PHASE), ord = match(Dx, dx_levels), lab = Dx) |>
+  select(id, col, ord, lab, n)
+nodes <- bind_rows(nodes,
+                   tibble(id = "Attrition", col = 5L, ord = 99L, lab = "Attrition",
+                          n = sum(flows$value[flows$tgt == "Attrition"]))) |>
+  arrange(col, ord) |>
+  group_by(col) |>
+  mutate(ytop = cumsum(n) - n + (row_number() - 1) * node_gap) |>     # earliest stage first = top of the column
+  ungroup()
+
+col_x   <- seq(0.01, 0.97, length.out = 5)            # horizontal position of each column (0-1)
+total_h <- max(nodes$ytop + nodes$n)                   # tallest column sets the vertical scale
+nodes <- nodes |>
+  mutate(xf = col_x[col],
+         yf = pmin(pmax((ytop + y_anchor * n) / total_h, 0.001), 0.999),
+         label = paste0(lab, " (", n, ")"))
+
+# column headers and legend are annotations (paper coordinates)
+headers <- lapply(seq_along(col_x), function(i)
+  list(x = col_x[i], y = 1.07, xref = "paper", yref = "paper", showarrow = FALSE, xanchor = "center",
+       text = paste0("<b>", c(phases, "Attrition")[i], "</b>"), font = list(size = 14)))
+leg_xy <- list(c(0.00, -0.08), c(0.50, -0.08), c(0.00, -0.13), c(0.50, -0.13))
+legend_items <- lapply(seq_along(link_cols), function(i)
+  list(x = leg_xy[[i]][1], y = leg_xy[[i]][2], xref = "paper", yref = "paper", showarrow = FALSE, xanchor = "left",
+       text = paste0("<span style='color:", sub("rgba\\((\\d+),(\\d+),(\\d+),.*", "rgb(\\1,\\2,\\3)", link_cols[i]),
+                     "'>&#9608;&#9608;</span> ", names(link_cols)[i]),
+       font = list(size = 12)))
+legend_title <- list(x = 0, y = -0.02, xref = "paper", yref = "paper", showarrow = FALSE, xanchor = "left",
+                     text = "<b>Ribbon colour = status of the participant's next phase-entry record</b>", font = list(size = 12))
+
+fig1 <- plot_ly(
+  type = "sankey", arrangement = "snap",       # "snap" keeps the order given by y and only spreads boxes that would overlap
+  node = list(label = nodes$label, x = nodes$xf, y = nodes$yf,
+              pad = 12, thickness = 18, color = "#333333", line = list(width = 0)),
+  link = list(source = match(flows$src, nodes$id) - 1, target = match(flows$tgt, nodes$id) - 1,
+              value = flows$value, color = unname(link_cols[flows$type])),
+  textfont = list(size = 11)
+) |>
+  layout(margin = list(t = 80, b = 140, l = 20, r = 20),
+         annotations = c(headers, list(legend_title), legend_items))
+fig1
+```
+
+## 6. Screening-to-baseline gap (one analysis for Results and Discussion)
+
+Screening dates come from `DXSUM.csv` (`VISCODE2 == "sc"`). They exist for ADNI2 and ADNI3 only, so the gap analysis covers new enrollees in those two phases.
+
+```{r gap}
+screen <- read_csv(file.path(data_dir, "DXSUM.csv"), show_col_types = FALSE) |>
+  filter(VISCODE2 == "sc") |>
+  transmute(RID = as.character(RID), PHASE = factor(PHASE, levels = phases), screen_date = as.Date(EXAMDATE)) |>
+  group_by(RID, PHASE) |> slice_min(screen_date, n = 1, with_ties = FALSE) |> ungroup()
+
+gap_df <- phase_entry |>
+  filter(entry_type == "New enrollee") |>
+  inner_join(screen, by = c("RID", "PHASE")) |>
+  mutate(gap_30d = as.numeric(EXAMDATE - screen_date) / 30) |>
+  filter(!is.na(oob_any), gap_30d >= 0, gap_30d <= 365 / 30) |>
+  mutate(oob = as.integer(oob_any))
+
+g0   <- glm(oob ~ 1,            binomial, data = gap_df)
+gdx  <- glm(oob ~ Dx,           binomial, data = gap_df)
+ggap <- glm(oob ~ gap_30d,      binomial, data = gap_df)
+gall <- glm(oob ~ Dx + gap_30d, binomial, data = gap_df)
+mcfadden <- function(m) 1 - as.numeric(logLik(m) / logLik(g0))    # state this definition in the Methods
+
+cat(sprintf("n = %d new enrollees (ADNI2/3), %d out of range, median gap %.0f days\n",
+            nrow(gap_df), sum(gap_df$oob), 30 * median(gap_df$gap_30d)))
+tibble(model = c("diagnosis", "gap", "diagnosis + gap"),
+       mcfadden_R2 = round(c(mcfadden(gdx), mcfadden(ggap), mcfadden(gall)), 3)) |> kable()
+anova(gdx,  gall, test = "Chisq")    # does gap add anything beyond diagnosis?
+anova(ggap, gall, test = "Chisq")    # does diagnosis add anything beyond gap?
+# Reference: pseudo-R2 0.092 / 0.007 / 0.102; gap added to diagnosis chi2 = 6.7 (p = 0.010); diagnosis added to gap chi2 = 67 (p < 0.001); n = 1462, 96 events
+```
+
+## 7. Field strength versus software
+
+### 7a. In ADNIMERGE the two are completely confounded
+
+```{r confound}
+visits |>
+  filter(!is.na(Hippocampus)) |>
+  count(PHASE, FS, field) |>
+  pivot_wider(names_from = field, values_from = n, values_fill = 0) |>
+  kable(caption = "Scans with a hippocampal volume, by phase, FreeSurfer version and field strength")
+# Every FS 4.3 scan is 1.5T and every FS 5.1 / 6.0 scan is 3T, so the two cannot be separated within ADNIMERGE.
+```
+
+### 7b. UCSF FreeSurfer 7.2.0 processed every scan with the same software
+
+```{r fsx7}
+u7 <- read_csv(file.path(data_dir, "UCSFFSX7.csv"), show_col_types = FALSE) |>
+  transmute(IMAGEUID = as.numeric(IMAGEUID), RID = as.character(RID), EXAMDATE = as.Date(EXAMDATE),
+            VISCODE2, field7 = FIELD_STRENGTH, hip7 = ST29SV + ST88SV, icv7 = ST10CV) |>
+  filter(!is.na(hip7), field7 %in% c("1.5T", "3T"))
+
+# Software offset on the SAME scans: FS 7.2.0 minus the original FreeSurfer version
+soft <- visits |>
+  filter(!is.na(Hippocampus), !is.na(IMAGEUID)) |>
+  mutate(IMAGEUID = as.numeric(IMAGEUID)) |>
+  inner_join(distinct(u7, IMAGEUID, .keep_all = TRUE) |> select(IMAGEUID, hip7), by = "IMAGEUID") |>
+  group_by(FS) |>
+  summarise(n = n(), mean_difference_mm3 = round(mean(hip7 - Hippocampus)))
+kable(soft, caption = "FreeSurfer 7.2.0 minus original version, same scans (mm3)")
+# Reference: about +186 (4.3), +189 (5.1), +190 (6.0)
+```
+
+```{r pairs}
+# Same person, same software (FS 7.2.0), a 1.5T and a 3T scan close in time
+a <- filter(u7, field7 == "1.5T") |> select(RID, d15 = EXAMDATE, h15 = hip7)
+b <- filter(u7, field7 == "3T")   |> select(RID, d3  = EXAMDATE, h3  = hip7)
+pairs <- suppressWarnings(inner_join(a, b, by = "RID")) |> mutate(gap = abs(as.numeric(d3 - d15)))
+
+nearest <- function(lim) {
+  pairs |> filter(gap <= lim) |>
+    arrange(gap) |> group_by(RID, d15) |> slice(1) |> ungroup() |>
+    arrange(gap) |> group_by(RID, d3)  |> slice(1) |> ungroup()
+}
+pair_res <- map_dfr(c(0, 30, 90), function(lim) {
+  q <- nearest(lim); dd <- q$h3 - q$h15; tt <- t.test(dd)
+  tibble(within_days = lim, pairs = nrow(q), participants = n_distinct(q$RID),
+         diff_3T_minus_1.5T = mean(dd), ci_low = tt$conf.int[1], ci_high = tt$conf.int[2])
+})
+kable(pair_res, digits = 1, caption = "Paired scans (mm3)")
+check("3T - 1.5T, same-day pairs (mm3)", pair_res$diff_3T_minus_1.5T[1], 141.1)
+```
+
+```{r fsx7-model}
+# Field-strength effect across all FS 7.2.0 scans, with a random intercept for each participant
+cov <- visits |> select(RID, VISCODE, Dx, AGE, PTGENDER) |> distinct(RID, VISCODE, .keep_all = TRUE)
+mmx <- u7 |>
+  inner_join(cov, by = c("RID", "VISCODE2" = "VISCODE")) |>
+  drop_na(Dx, AGE, PTGENDER, icv7) |>
+  mutate(Dx3 = relevel(factor(if_else(Dx == "SMC", "CN", Dx)), ref = "AD"))
+
+m_f7 <- lmer(hip7 ~ Dx3 + field7 + AGE + PTGENDER + I(icv7 / 1e5) + (1 | RID), data = mmx, control = ctrl)
+tidy_fixed(m_f7) |> filter(str_detect(term, "field7|AGE|PTGENDER|icv7")) |> kable(digits = 3)
+check("field strength effect, FS 7.2.0 mixed model (mm3)", fixef(m_f7)[["field73T"]], 130.0, 0.1)
+```
+
+## 8. Cohort effect: rollover versus new enrollees
+
+```{r rollover}
+long <- visits |> filter(!is.na(Hippocampus))
+
+# Table 4 (unadjusted)
+m4 <- lmer(Hippocampus ~ yrs * status + (yrs | RID), data = long, control = ctrl)
+# Adjusted for age, sex and baseline diagnosis
+adj <- long |> drop_na(AGE, PTGENDER, DX_bl) |> mutate(DX_bl = relevel(factor(DX_bl), ref = "AD"))
+m4a <- lmer(Hippocampus ~ yrs * status + AGE + PTGENDER + DX_bl + (yrs | RID), data = adj, control = ctrl)
+
+# Which rows does the adjusted model lose, and why? (explains N = 8,840 vs 8,853)
+tibble(model = c("unadjusted", "adjusted"), obs = c(nobs(m4), nobs(m4a)),
+       participants = c(ngrps(m4)[["RID"]], ngrps(m4a)[["RID"]])) |> kable()
+long |> summarise(missing_DX_bl = sum(is.na(DX_bl)), missing_AGE = sum(is.na(AGE)), missing_sex = sum(is.na(PTGENDER))) |> kable()
+
+check("Table 4 interaction (yrs x rollover)", fixef(m4)[["yrs:statusRollover"]], 27.87)
+check("Adjusted interaction", fixef(m4a)[["yrs:statusRollover"]], 26.86)
+```
+
+```{r rollover-scanner}
+# Scanner / software as TIME-VARYING covariates.
+# A. FS 7.2.0 volumes for every scan (software constant), with and without field strength
+longA <- long |>
+  mutate(IMAGEUID = as.numeric(IMAGEUID)) |>
+  inner_join(distinct(u7, IMAGEUID, .keep_all = TRUE) |> select(IMAGEUID, hip7, field7), by = "IMAGEUID") |>
+  drop_na(AGE, PTGENDER, DX_bl, ICV) |>
+  mutate(DX_bl = relevel(factor(DX_bl), ref = "AD"))
+
+mA1 <- lmer(hip7 ~ yrs * status + AGE + PTGENDER + DX_bl + I(ICV / 1e5) + (yrs | RID), data = longA, control = ctrl)
+mA2 <- update(mA1, . ~ . + field7)
+
+# B. Original ADNIMERGE volumes + scanner/software era (field strength and FreeSurfer version are collinear here)
+longB <- long |>
+  drop_na(AGE, PTGENDER, DX_bl, ICV, FS) |>
+  mutate(DX_bl = relevel(factor(DX_bl), ref = "AD"), FS = factor(FS, levels = c("FS 4.3", "FS 5.x", "FS 6/7")))
+mB <- lmer(Hippocampus ~ yrs * status + AGE + PTGENDER + DX_bl + FS + I(ICV / 1e5) + (yrs | RID), data = longB, control = ctrl)
+
+summ <- function(m, label) {
+  tidy_fixed(m) |>
+    filter(term %in% c("yrs", "statusRollover", "yrs:statusRollover", "field73T")) |>
+    mutate(model = label, n_obs = nobs(m), n_participants = ngrps(m)[["RID"]])
+}
+bind_rows(summ(m4, "unadjusted"), summ(m4a, "adjusted (age, sex, diagnosis)"),
+          summ(mA1, "A: FS 7.2.0 volumes"), summ(mA2, "A: FS 7.2.0 + field strength"),
+          summ(mB, "B: ADNIMERGE + scanner era")) |>
+  select(model, term, estimate, std.error, conf.low, conf.high, p.value, n_obs, n_participants) |>
+  kable(digits = 3)
+
+check("A (FS 7.2.0) interaction", fixef(mA1)[["yrs:statusRollover"]], 31.94)
+check("A + field strength interaction", fixef(mA2)[["yrs:statusRollover"]], 25.44)
+check("B (scanner era) interaction", fixef(mB)[["yrs:statusRollover"]], 15.72, 0.15)
+sapply(list(m4, m4a, mA1, mA2, mB), isSingular)    # TRUE = singular fit: simplify the random-effect structure
+```
+
+The `field7` coefficient in model A is estimated from within-person scanner changes that coincide with the passage of time, so it is not a clean estimate of the field-strength effect (it is about 330 mm3 here, against 130 to 140 mm3 from paired same-software scans). Use the paired estimate in Section 7b for the field-strength effect and treat model A as a sensitivity check on the rollover interaction.
+
+```{r figure2}
+# Figure 2 from model A with field strength; the held-constant covariate values belong in the legend
+pred <- ggemmeans(mA2, terms = c("yrs [0:10 by=1]", "status"), condition = c(field7 = "3T"))
+attr(pred, "constant.values")
+
+ggplot(pred, aes(x, predicted, colour = group, fill = group)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.15, colour = NA) +
+  labs(x = "Years from first visit", y = "Predicted hippocampal volume (mm3)",
+       colour = "Cohort status", fill = "Cohort status") +
+  theme_minimal()
+```
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
